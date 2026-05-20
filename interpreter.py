@@ -1,9 +1,46 @@
 """zhlang 解释器 - 树遍历执行"""
 
 from __future__ import annotations
+import sys
 from typing import Any, Callable
 from . import ast_nodes as ast
 from .parser import Parser
+
+
+# --- 安全配置 ---
+
+# 允许导入的模块白名单（禁止 os、subprocess、sys 等危险模块）
+SAFE_MODULES = frozenset({
+    'math', 'random', 'datetime', 'time', 'collections',
+    'itertools', 'functools', 'string', 're', 'json',
+    'csv', 'hashlib', 'base64', 'copy', 'pprint',
+})
+
+# 安全模块中允许访问的属性白名单
+SAFE_MODULE_ATTRS = frozenset({
+    'math.sin', 'math.cos', 'math.tan', 'math.sqrt', 'math.log',
+    'math.log10', 'math.log2', 'math.exp', 'math.pow', 'math.floor',
+    'math.ceil', 'math.pi', 'math.e', 'math.inf', 'math.nan',
+    'math.factorial', 'math.gcd', 'math.fabs', 'math.degrees',
+    'math.radians', 'math.hypot',
+    'random.random', 'random.randint', 'random.choice', 'random.shuffle',
+    'random.sample', 'random.uniform', 'random.seed',
+    'datetime.datetime', 'datetime.date', 'datetime.time', 'datetime.timedelta',
+    'time.time', 'time.sleep', 'time.strftime', 'time.localtime',
+    'json.loads', 'json.dumps', 'json.load', 'json.dump',
+    'collections.Counter', 'collections.defaultdict', 'collections.OrderedDict',
+    're.match', 're.search', 're.findall', 're.sub', 're.split',
+    'string.ascii_letters', 'string.digits', 'string.punctuation',
+})
+
+# 循环迭代上限（防止 DoS）
+MAX_LOOP_ITERATIONS = 100_000
+
+# 递归深度上限（防止栈溢出）
+MAX_RECURSION_DEPTH = 500
+
+# 提高 Python 递归限制以支持 zhlang 的递归深度检查
+sys.setrecursionlimit(MAX_RECURSION_DEPTH * 4 + 100)
 
 
 class ReturnSignal(Exception):
@@ -208,6 +245,7 @@ BUILTINS: dict[str, Any] = {
 class Interpreter:
     def __init__(self):
         self.global_env = Environment()
+        self._call_depth = 0
         for name, value in BUILTINS.items():
             self.global_env.set(name, value)
 
@@ -278,14 +316,27 @@ class Interpreter:
             return class_env.vars
 
         if isinstance(stmt, ast.ImportStmt):
+            if stmt.module not in SAFE_MODULES:
+                raise ZhlRuntimeError(
+                    f"安全限制: 禁止导入模块 '{stmt.module}'，仅允许: {', '.join(sorted(SAFE_MODULES))}"
+                )
             module = __import__(stmt.module)
             name = stmt.alias or stmt.module
             env.set(name, module)
             return module
 
         if isinstance(stmt, ast.FromImportStmt):
+            if stmt.module not in SAFE_MODULES:
+                raise ZhlRuntimeError(
+                    f"安全限制: 禁止导入模块 '{stmt.module}'，仅允许: {', '.join(sorted(SAFE_MODULES))}"
+                )
             module = __import__(stmt.module)
             for name in stmt.names:
+                attr_key = f"{stmt.module}.{name}"
+                if attr_key not in SAFE_MODULE_ATTRS:
+                    raise ZhlRuntimeError(
+                        f"安全限制: 禁止访问 '{attr_key}'"
+                    )
                 env.set(name, getattr(module, name))
             return module
 
@@ -314,7 +365,13 @@ class Interpreter:
 
     def _exec_while(self, stmt: ast.WhileStmt, env: Environment):
         result = None
+        iterations = 0
         while self._eval(stmt.condition, env):
+            iterations += 1
+            if iterations > MAX_LOOP_ITERATIONS:
+                raise ZhlRuntimeError(
+                    f"安全限制: 循环超过 {MAX_LOOP_ITERATIONS} 次迭代上限"
+                )
             try:
                 for s in stmt.body:
                     result = self._exec_stmt(s, env)
@@ -329,7 +386,11 @@ class Interpreter:
         if not hasattr(iterable, '__iter__'):
             raise ZhlRuntimeError(f"'{type(iterable).__name__}' 不可迭代")
         result = None
-        for item in iterable:
+        for i, item in enumerate(iterable):
+            if i >= MAX_LOOP_ITERATIONS:
+                raise ZhlRuntimeError(
+                    f"安全限制: 循环超过 {MAX_LOOP_ITERATIONS} 次迭代上限"
+                )
             env.set(stmt.var, item)
             try:
                 for s in stmt.body:
@@ -432,11 +493,16 @@ class Interpreter:
         return self._call_function(callee, args)
 
     def _call_function(self, callee: Any, args: list) -> Any:
-        if callable(callee) and not isinstance(callee, (ZhlFunction, ZhlLambda)):
-            return callee(*args)
-
+        # 只允许调用 zhl 函数/lambda 或白名单中的内建函数
         if isinstance(callee, (ZhlFunction, ZhlLambda)):
+            self._call_depth += 1
+            if self._call_depth > MAX_RECURSION_DEPTH:
+                self._call_depth -= 1
+                raise ZhlRuntimeError(
+                    f"安全限制: 递归深度超过 {MAX_RECURSION_DEPTH} 层上限"
+                )
             if len(args) != len(callee.params):
+                self._call_depth -= 1
                 raise ZhlRuntimeError(
                     f"参数数量不匹配: 期望 {len(callee.params)}, 实际 {len(args)}"
                 )
@@ -446,11 +512,17 @@ class Interpreter:
             try:
                 for stmt in callee.body:
                     self._exec_stmt(stmt, func_env)
+                self._call_depth -= 1
                 return None
             except ReturnSignal as ret:
+                self._call_depth -= 1
                 return ret.value
 
-        raise ZhlRuntimeError(f"'{type(callee).__name__}' 不可调用")
+        # 内建函数（已在 BUILTINS 中注册的）
+        if callable(callee) and callee in BUILTINS.values():
+            return callee(*args)
+
+        raise ZhlRuntimeError(f"安全限制: 禁止调用未授权的函数 '{type(callee).__name__}'")
 
     def _eval_index(self, expr: ast.IndexExpr, env: Environment) -> Any:
         obj = self._eval(expr.obj, env)

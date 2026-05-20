@@ -43,3 +43,20 @@ ENV/
 *.swp
 *.swo
 *~
+
+# 敏感文件 / Sensitive files
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret
+*.credentials
+secrets/
+credentials/
+**/secret.json
+**/credentials.json
+config.local.*
+*.bak
+*.tmp
